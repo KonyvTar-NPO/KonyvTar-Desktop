@@ -6,17 +6,21 @@ using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using KönyvTár.Services;
 
 namespace KönyvTár.Services.Api;
 
 public sealed class ApiClient : IDisposable
 {
-    public const string DefaultBaseUrl = "http://localhost:8000";
+    //public const string DefaultBaseUrl = "http://100.95.106.113:8000";
+    public const string DefaultBaseUrl = "http://127.0.0.1:8000";
+
 
     private const int PageSize = 100;
 
     private readonly HttpClient _httpClient;
     private readonly JsonSerializerOptions _jsonOptions;
+    private readonly OfflineSyncCoordinator _offlineSync;
     private string? _token;
 
     public ApiClient(string? baseUrl = null)
@@ -46,6 +50,7 @@ public sealed class ApiClient : IDisposable
             PropertyNameCaseInsensitive = true,
             PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
         };
+        _offlineSync = new OfflineSyncCoordinator(this);
     }
 
     public Uri BaseAddress => _httpClient.BaseAddress!;
@@ -65,11 +70,33 @@ public sealed class ApiClient : IDisposable
             CurrentUser = ApiMapping.ToUser(currentUser);
             return CurrentUser;
         }
+        catch (ApiException exception) when (exception.IsNetworkFailure)
+        {
+            throw;
+        }
         catch
         {
             _token = null;
             CurrentUser = null;
             throw;
+        }
+    }
+
+    internal void SetCachedUser(ApiUser user) => CurrentUser = user;
+
+    internal Task<bool> SyncPendingAsync(string userId) => _offlineSync.SyncPendingAsync(userId);
+
+    internal T? Deserialize<T>(JsonElement value) => value.Deserialize<T>(_jsonOptions);
+
+    internal async Task CheckConnectivityAsync()
+    {
+        try
+        {
+            await GetAsync<ApiUserDto>("auth/me");
+        }
+        catch (ApiException exception) when (exception.IsNetworkFailure)
+        {
+            OfflineStatus.SetOffline(true);
         }
     }
 
@@ -241,6 +268,31 @@ public sealed class ApiClient : IDisposable
             cancellationToken);
     }
 
+    internal async Task<ApiSyncResult> SyncCommandAsync(
+        string commandId,
+        string type,
+        string? target,
+        long? expectedVersion,
+        object payload,
+        CancellationToken cancellationToken = default)
+    {
+        var response = await SendJsonAsync<ApiSyncBatch>(
+            HttpMethod.Post,
+            "sync/commands",
+            new
+            {
+                commands = new[]
+                {
+                    new { command_id = commandId, type, target, expected_version = expectedVersion, payload },
+                },
+            },
+            cancellationToken);
+
+        return response.Results.Count == 1
+            ? response.Results[0]
+            : throw EmptyResponse();
+    }
+
     public void Dispose() => _httpClient.Dispose();
 
     private async Task<T> SendJsonAsync<T>(
@@ -287,7 +339,10 @@ public sealed class ApiClient : IDisposable
                 cancellationToken);
 
             if (response.IsSuccessStatusCode)
+            {
+                OfflineStatus.SetOffline(false);
                 return response;
+            }
 
             var responseBody = await response.Content.ReadAsStringAsync(cancellationToken);
             response.Dispose();

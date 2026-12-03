@@ -11,6 +11,7 @@ using KönyvTár.Models;
 using KönyvTár.Notifications;
 using KönyvTár.Services;
 using KönyvTár.Services.Api;
+using System.Threading;
 
 namespace KönyvTár.ViewModels;
 
@@ -19,6 +20,8 @@ public partial class MainWindowViewModel : ViewModelBase
     private readonly IBookService _bookService;
     private readonly IUserService _userService;
     private readonly ILendingService _lendingService;
+    private readonly ApiClient? _apiClient;
+    private readonly SemaphoreSlim _loadLock = new(1, 1);
     private ApiUser? _currentUser;
     private string _searchText = string.Empty;
     private string _statusFilter = "Minden";
@@ -48,6 +51,8 @@ public partial class MainWindowViewModel : ViewModelBase
     public string CurrentUserName => _currentUser?.FullName ?? "Könyvtáros";
 
     public string CurrentUserEmail => _currentUser?.Email ?? string.Empty;
+
+    public bool IsOffline => OfflineStatus.IsOffline;
 
     public string CurrentUserRoleLabel => _currentUser?.IsAdmin == true
         ? "Rendszergazda"
@@ -274,6 +279,7 @@ public partial class MainWindowViewModel : ViewModelBase
                 SelectedLending = savedLending;
 
             RefreshFilteredLendings();
+            await PersistOfflineSnapshotAsync();
             NotifySelectedBookLendingChanged();
             const string message = "A kölcsönzés adatai mentve.";
             LendingStatusMessage = message;
@@ -324,6 +330,7 @@ public partial class MainWindowViewModel : ViewModelBase
             OnPropertyChanged(nameof(IsSelectedBookLent));
             OnPropertyChanged(nameof(CanStartLending));
             const string message = "A kölcsönzés törölve.";
+            await PersistOfflineSnapshotAsync();
             LendingStatusMessage = message;
             ToastService.Instance.ShowSuccess(message);
         }
@@ -373,6 +380,7 @@ public partial class MainWindowViewModel : ViewModelBase
             NotifySelectedBookLendingChanged();
             OnPropertyChanged(nameof(IsSelectedBookLent));
             OnPropertyChanged(nameof(CanStartLending));
+            await PersistOfflineSnapshotAsync();
             const string message = "A könyv visszahozatala rögzítve.";
             LendingStatusMessage = message;
             ToastService.Instance.ShowSuccess(message);
@@ -409,6 +417,7 @@ public partial class MainWindowViewModel : ViewModelBase
             RefreshStatusFilters();
             RefreshFilteredBooks();
             RefreshHomeSummary();
+            await PersistOfflineSnapshotAsync();
             const string message = "A könyv adatai mentve.";
             LendingStatusMessage = message;
             ToastService.Instance.ShowSuccess(message);
@@ -503,7 +512,8 @@ public partial class MainWindowViewModel : ViewModelBase
             new ApiBookService(apiClient),
             new ApiUserService(apiClient),
             new ApiLendingService(apiClient),
-            apiClient.CurrentUser)
+            apiClient.CurrentUser,
+            apiClient)
     {
     }
 
@@ -511,12 +521,16 @@ public partial class MainWindowViewModel : ViewModelBase
         IBookService bookService,
         IUserService userService,
         ILendingService lendingService,
-        ApiUser? currentUser = null)
+        ApiUser? currentUser = null,
+        ApiClient? apiClient = null)
     {
         _bookService = bookService;
         _userService = userService;
         _lendingService = lendingService;
+        _apiClient = apiClient;
         _currentUser = currentUser;
+        OfflineStatus.Changed += _ => Avalonia.Threading.Dispatcher.UIThread.Post(
+            () => OnPropertyChanged(nameof(IsOffline)));
 
         Books.CollectionChanged += (_, _) => RefreshHomeSummary();
         Users.CollectionChanged += (_, _) =>
@@ -536,6 +550,21 @@ public partial class MainWindowViewModel : ViewModelBase
 
     private async Task LoadDataAsync()
     {
+        await _loadLock.WaitAsync();
+        try
+        {
+        if (_apiClient is not null && _currentUser?.Id is { Length: > 0 } userId)
+        {
+            try
+            {
+                await _apiClient.SyncPendingAsync(userId);
+            }
+            catch (Exception exception)
+            {
+                Console.WriteLine(exception);
+                OfflineStatus.SetOffline(true);
+            }
+        }
         IsLoading = true;
         var errors = new List<string>();
 
@@ -582,6 +611,23 @@ public partial class MainWindowViewModel : ViewModelBase
         RefreshFilteredLendings();
         RefreshHomeSummary();
         IsLoading = false;
+        }
+        finally
+        {
+            _loadLock.Release();
+        }
+    }
+
+    public Task ReloadDataAsync() => LoadDataAsync();
+
+    private Task PersistOfflineSnapshotAsync()
+    {
+        if (_currentUser?.Id is not { Length: > 0 } userId)
+            return Task.CompletedTask;
+        return Task.WhenAll(
+            OfflineStore.Instance.SaveAsync(userId, "books", Books.ToList()),
+            OfflineStore.Instance.SaveAsync(userId, "users", Users.ToList()),
+            OfflineStore.Instance.SaveAsync(userId, "lendings", Lendings.ToList()));
     }
 
     private static async Task<IReadOnlyList<T>> LoadOrEmptyAsync<T>(
@@ -641,6 +687,7 @@ public partial class MainWindowViewModel : ViewModelBase
 
             Lendings.Add(lending);
             MarkBookAsLent(lending.InventoryCode);
+            await PersistOfflineSnapshotAsync();
             RefreshFilteredLendings();
             NotifySelectedBookLendingChanged();
             OnPropertyChanged(nameof(IsSelectedBookLent));

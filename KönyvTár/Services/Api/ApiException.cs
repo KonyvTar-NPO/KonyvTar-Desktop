@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Net;
+using System.Net.Http;
 using System.Text.Json;
 
 namespace KönyvTár.Services.Api;
@@ -49,6 +50,9 @@ public sealed class ApiException : Exception
     public IReadOnlyDictionary<string, string[]> ValidationErrors { get; }
 
     public bool IsUnauthorized => StatusCode == HttpStatusCode.Unauthorized;
+
+    public bool IsNetworkFailure => StatusCode is null
+                                    && (InnerException is HttpRequestException or OperationCanceledException);
 
     public static ApiException FromResponse(HttpStatusCode statusCode, string? responseBody)
     {

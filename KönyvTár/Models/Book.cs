@@ -10,4 +10,8 @@ public sealed record Book(
     string? AuthorId = null,
     string? PublisherId = null,
     string? LibraryId = null,
-    string? LibraryName = null);
+    string? LibraryName = null,
+    long BookSyncVersion = 1,
+    long CopySyncVersion = 1,
+    string? BookOfflineKey = null,
+    string? CopyOfflineKey = null);

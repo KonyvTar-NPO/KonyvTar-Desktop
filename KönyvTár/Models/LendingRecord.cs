@@ -15,4 +15,5 @@ public sealed record LendingRecord(
     bool NotifyByEmail,
     string Title = "",
     string Author = "",
-    string Publisher = "");
+    string Publisher = "",
+    long SyncVersion = 1);

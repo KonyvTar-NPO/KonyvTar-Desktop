@@ -95,7 +95,18 @@
             </StackPanel>
         </DrawerPage.DrawerFooter>
 
-        <ContentControl x:Name="MainContent" />
+        <Grid RowDefinitions="*,Auto">
+            <ContentControl x:Name="MainContent" Grid.Row="0" />
+            <Border Grid.Row="1" IsVisible="{Binding IsOffline}"
+                    Background="{DynamicResource SurfaceBackground}"
+                    BorderBrush="{DynamicResource SecondaryText}" BorderThickness="0,1,0,0"
+                    Padding="8,4">
+                <TextBlock Text="Offline mód — a helyi adatok láthatók; a függő módosítások szinkronizálásra várnak."
+                           HorizontalAlignment="Center"
+                           Foreground="{DynamicResource SecondaryText}"
+                           FontSize="11" />
+            </Border>
+        </Grid>
     </DrawerPage>
 
     <Window.Styles>

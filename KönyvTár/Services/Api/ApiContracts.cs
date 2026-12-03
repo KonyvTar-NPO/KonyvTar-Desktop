@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Text.Json;
 using KönyvTár.Models;
 
 namespace KönyvTár.Services.Api;
@@ -53,6 +54,20 @@ internal sealed class ApiMeta
 internal sealed class ApiDataEnvelope<T>
 {
     public T? Data { get; set; }
+}
+
+internal sealed class ApiSyncBatch
+{
+    public List<ApiSyncResult> Results { get; set; } = [];
+}
+
+internal sealed class ApiSyncResult
+{
+    public string? CommandId { get; set; }
+    public bool Success { get; set; }
+    public string? Status { get; set; }
+    public JsonElement Result { get; set; }
+    public bool Replayed { get; set; }
 }
 
 internal sealed class ApiLoginEnvelope
@@ -118,7 +133,7 @@ internal sealed class ApiBookDto
 
     public int? PublicationYear { get; set; }
 
-    public string? Genre { get; set; }
+    public long SyncVersion { get; set; } = 1;
 
     public ApiAuthorDto? Author { get; set; }
 
@@ -136,6 +151,8 @@ internal sealed class ApiBookCopyDto
     public string? BookCondition { get; set; }
 
     public string? BookStatus { get; set; }
+
+    public long SyncVersion { get; set; } = 1;
 
     public ApiBookDto? Book { get; set; }
 
@@ -160,6 +177,8 @@ internal sealed class ApiMembershipDto
 internal sealed class ApiBorrowingDto
 {
     public string? Id { get; set; }
+
+    public long SyncVersion { get; set; } = 1;
 
     public string? InventoryCode { get; set; }
 
@@ -228,7 +247,11 @@ internal static class ApiMapping
             book?.AuthorId,
             book?.PublisherId,
             copy.LibraryId,
-            copy.Library?.Name);
+            copy.Library?.Name,
+            book?.SyncVersion ?? 1,
+            copy.SyncVersion,
+            book?.Isbn ?? copy.Isbn,
+            copy.InventoryCode);
     }
 
     public static LendingRecord ToLending(ApiBorrowingDto dto, DateTimeOffset now, ApiBookDto? metadata = null)
@@ -255,7 +278,8 @@ internal static class ApiMapping
             dto.NotifyByEmail,
             book?.Title ?? string.Empty,
             book?.Author?.Name ?? string.Empty,
-            book?.Publisher?.Name ?? string.Empty);
+            book?.Publisher?.Name ?? string.Empty,
+            dto.SyncVersion);
     }
 
     public static string BookStatusLabel(string? status) => status switch

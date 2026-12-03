@@ -3,6 +3,11 @@ using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Interactivity;
 using Material.Icons;
+using Avalonia.Threading;
+using System;
+using System.Threading;
+using System.Threading.Tasks;
+using KönyvTár.Services;
 using KönyvTár.Services.Api;
 using KönyvTár.ViewModels;
 using KönyvTár.Views.Main;
@@ -17,6 +22,8 @@ public partial class MainWindow : Window
     private readonly LendingsView _lendingsView = new();
     private readonly SettingsView _settingsView = new();
     private readonly ProfileView _profileView = new();
+    private readonly Timer _connectivityTimer;
+    private int _checkingConnectivity;
 
     public MainWindow()
         : this(new MainWindowViewModel(), new ApiClient())
@@ -27,6 +34,8 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
         _apiClient = apiClient;
+        _connectivityTimer = new Timer(CheckConnectivity, null, TimeSpan.FromSeconds(20), TimeSpan.FromSeconds(30));
+        Closed += (_, _) => _connectivityTimer.Dispose();
         DataContext = viewModel;
 
         _homeView.DataContext = viewModel;
@@ -44,6 +53,27 @@ public partial class MainWindow : Window
         SettingsButton.Click += OnSettingsButtonClick;
         LogoutButton.Click += OnLogoutButtonClick;
         UpdateThemeButton();
+    }
+
+    private async void CheckConnectivity(object? state)
+    {
+        if (Interlocked.Exchange(ref _checkingConnectivity, 1) != 0)
+            return;
+        try
+        {
+            var wasOffline = OfflineStatus.IsOffline;
+            await _apiClient.CheckConnectivityAsync();
+            if (wasOffline || OfflineStatus.IsOffline)
+                Dispatcher.UIThread.Post(async () => await ((MainWindowViewModel)DataContext!).ReloadDataAsync());
+        }
+        catch (Exception exception)
+        {
+            Console.WriteLine(exception);
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _checkingConnectivity, 0);
+        }
     }
 
     private void OnThemeButtonClick(object? sender, RoutedEventArgs e)

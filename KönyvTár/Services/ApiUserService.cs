@@ -20,6 +20,30 @@ public sealed class ApiUserService : IUserService
     public async Task<IReadOnlyList<LibraryUser>> GetUsersAsync(
         CancellationToken cancellationToken = default)
     {
+        var userId = _client.CurrentUser?.Id;
+        if (OfflineStatus.IsOffline && !string.IsNullOrWhiteSpace(userId) &&
+            await OfflineStore.Instance.LoadAsync<List<LibraryUser>>(userId, "users") is { } cached)
+            return cached;
+
+        try
+        {
+            var users = await FetchUsersAsync(cancellationToken);
+            if (!string.IsNullOrWhiteSpace(userId))
+                await OfflineStore.Instance.SaveAsync(userId, "users", users);
+            return users;
+        }
+        catch (ApiException exception) when (exception.IsNetworkFailure)
+        {
+            OfflineStatus.SetOffline(true);
+            if (!string.IsNullOrWhiteSpace(userId) &&
+                await OfflineStore.Instance.LoadAsync<List<LibraryUser>>(userId, "users") is { } offlineCache)
+                return offlineCache;
+            throw;
+        }
+    }
+
+    private async Task<IReadOnlyList<LibraryUser>> FetchUsersAsync(CancellationToken cancellationToken)
+    {
         var memberships = await _client.GetAllAsync<ApiMembershipDto>(
             "memberships?status=active",
             cancellationToken);

@@ -11,13 +11,39 @@ namespace KönyvTár.Services;
 public sealed class ApiBookService : IBookService
 {
     private readonly ApiClient _client;
+    private readonly OfflineSyncCoordinator _offlineSync;
 
     public ApiBookService(ApiClient client)
     {
         _client = client;
+        _offlineSync = new OfflineSyncCoordinator(client);
     }
 
     public async Task<IReadOnlyList<Book>> GetBooksAsync(CancellationToken cancellationToken = default)
+    {
+        var userId = _client.CurrentUser?.Id;
+        if (OfflineStatus.IsOffline && !string.IsNullOrWhiteSpace(userId) &&
+            await OfflineStore.Instance.LoadAsync<List<Book>>(userId, "books") is { } cached)
+            return cached;
+
+        try
+        {
+            var books = await FetchBooksAsync(cancellationToken);
+            if (!string.IsNullOrWhiteSpace(userId))
+                await OfflineStore.Instance.SaveAsync(userId, "books", books);
+            return books;
+        }
+        catch (ApiException exception) when (exception.IsNetworkFailure)
+        {
+            OfflineStatus.SetOffline(true);
+            if (!string.IsNullOrWhiteSpace(userId) &&
+                await OfflineStore.Instance.LoadAsync<List<Book>>(userId, "books") is { } offlineCache)
+                return offlineCache;
+            throw;
+        }
+    }
+
+    private async Task<IReadOnlyList<Book>> FetchBooksAsync(CancellationToken cancellationToken)
     {
         var booksTask = _client.GetAllAsync<ApiBookDto>("books", cancellationToken);
         var copiesTask = GetBookCopiesAsync(cancellationToken);
@@ -46,6 +72,8 @@ public sealed class ApiBookService : IBookService
         Book updatedBook,
         CancellationToken cancellationToken = default)
     {
+        var userId = _client.CurrentUser?.Id
+            ?? throw new ApiException("A bejelentkezett felhasználó nem azonosítható.");
         var authorChanged = !string.Equals(
             originalBook.Author,
             updatedBook.Author,
@@ -65,14 +93,10 @@ public sealed class ApiBookService : IBookService
 
         var authorId = originalBook.AuthorId;
         var publisherId = originalBook.PublisherId;
-
-        if (authorChanged)
-            authorId = await ResolveAuthorIdAsync(updatedBook.Author.Trim(), cancellationToken);
-
-        if (publisherChanged)
-            publisherId = await ResolvePublisherIdAsync(updatedBook.Publisher.Trim(), cancellationToken);
-
-        ApiBookDto? savedBook = null;
+        long bookVersion = originalBook.BookSyncVersion;
+        long copyVersion = originalBook.CopySyncVersion;
+        var bookQueued = false;
+        var copyQueued = false;
 
         if (titleChanged || isbnChanged || authorChanged || publisherChanged)
         {
@@ -81,22 +105,48 @@ public sealed class ApiBookService : IBookService
 
             var payload = new Dictionary<string, object?>
             {
-                ["title"] = updatedBook.Title.Trim(),
             };
+
+            if (titleChanged)
+                payload["title"] = updatedBook.Title.Trim();
 
             if (isbnChanged)
                 payload["isbn"] = updatedBook.ISBN.Trim();
 
             if (authorChanged)
-                payload["author_id"] = authorId;
+            {
+                if (!OfflineStatus.IsOffline)
+                {
+                    try { authorId = await ResolveAuthorIdAsync(updatedBook.Author.Trim(), cancellationToken); }
+                    catch (ApiException exception) when (exception.IsNetworkFailure) { OfflineStatus.SetOffline(true); }
+                }
+                payload[OfflineStatus.IsOffline ? "author_name" : "author_id"] =
+                    OfflineStatus.IsOffline ? updatedBook.Author.Trim() : authorId;
+            }
 
             if (publisherChanged)
-                payload["publisher_id"] = publisherId;
+            {
+                if (!OfflineStatus.IsOffline)
+                {
+                    try { publisherId = await ResolvePublisherIdAsync(updatedBook.Publisher.Trim(), cancellationToken); }
+                    catch (ApiException exception) when (exception.IsNetworkFailure) { OfflineStatus.SetOffline(true); }
+                }
+                payload[OfflineStatus.IsOffline ? "publisher_name" : "publisher_id"] =
+                    OfflineStatus.IsOffline ? updatedBook.Publisher.Trim() : publisherId;
+            }
 
-            savedBook = await _client.PatchAsync<ApiBookDto>(
-                $"books/{Uri.EscapeDataString(originalBook.ISBN)}",
-                payload,
-                cancellationToken);
+            var result = await _offlineSync.ExecuteOrQueueAsync(
+                userId,
+                Guid.NewGuid().ToString(),
+                "book.update",
+                originalBook.BookOfflineKey ?? originalBook.ISBN,
+                originalBook.BookSyncVersion,
+                payload);
+            bookQueued = result is null;
+            if (result?.Result.TryGetProperty("data", out var bookData) == true &&
+                bookData.TryGetProperty("sync_version", out var savedVersion) &&
+                savedVersion.TryGetInt64(out var parsedBookVersion))
+                bookVersion = parsedBookVersion;
         }
 
         if (!string.Equals(
@@ -107,25 +157,45 @@ public sealed class ApiBookService : IBookService
             if (string.IsNullOrWhiteSpace(originalBook.InventoryCode))
                 throw new ApiException("A példány leltári száma hiányzik, ezért nem módosítható.");
 
-            await _client.PatchAsync<ApiBookCopyDto>(
-                $"book-copies/{Uri.EscapeDataString(originalBook.InventoryCode)}",
-                new Dictionary<string, object?>
-                {
-                    ["inventory_code"] = updatedBook.InventoryCode.Trim(),
-                },
-                cancellationToken);
+            var result = await _offlineSync.ExecuteOrQueueAsync(
+                userId,
+                Guid.NewGuid().ToString(),
+                "copy.update",
+                originalBook.CopyOfflineKey ?? originalBook.InventoryCode,
+                originalBook.CopySyncVersion,
+                new Dictionary<string, object?> { ["inventory_code"] = updatedBook.InventoryCode.Trim() });
+            copyQueued = result is null;
+            if (result?.Result.TryGetProperty("data", out var copyData) == true &&
+                copyData.TryGetProperty("sync_version", out var savedVersion) &&
+                savedVersion.TryGetInt64(out var parsedCopyVersion))
+                copyVersion = parsedCopyVersion;
         }
 
-        return updatedBook with
+        var savedBook = updatedBook with
         {
-            Title = savedBook?.Title ?? updatedBook.Title,
-            Author = savedBook?.Author?.Name ?? updatedBook.Author,
-            Publisher = savedBook?.Publisher?.Name ?? updatedBook.Publisher,
-            ISBN = savedBook?.Isbn ?? updatedBook.ISBN,
+            Title = updatedBook.Title.Trim(),
+            Author = updatedBook.Author.Trim(),
+            Publisher = updatedBook.Publisher.Trim(),
+            ISBN = updatedBook.ISBN.Trim(),
             InventoryCode = updatedBook.InventoryCode.Trim(),
             AuthorId = authorId,
             PublisherId = publisherId,
+            BookSyncVersion = bookVersion,
+            CopySyncVersion = copyVersion,
+            BookOfflineKey = bookQueued ? originalBook.BookOfflineKey ?? originalBook.ISBN : updatedBook.ISBN.Trim(),
+            CopyOfflineKey = copyQueued ? originalBook.CopyOfflineKey ?? originalBook.InventoryCode : updatedBook.InventoryCode.Trim(),
         };
+
+        var books = await OfflineStore.Instance.LoadAsync<List<Book>>(userId, "books") ?? [];
+        var index = books.FindIndex(book =>
+            string.Equals(book.CopyOfflineKey ?? book.InventoryCode,
+                originalBook.CopyOfflineKey ?? originalBook.InventoryCode, StringComparison.OrdinalIgnoreCase));
+        if (index >= 0)
+        {
+            books[index] = savedBook;
+            await OfflineStore.Instance.SaveAsync(userId, "books", books);
+        }
+        return savedBook;
     }
 
     private async Task<IReadOnlyList<ApiBookCopyDto>> GetBookCopiesAsync(

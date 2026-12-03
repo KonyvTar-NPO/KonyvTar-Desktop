@@ -9,6 +9,8 @@ using KönyvTár.ViewModels;
 using KönyvTár.Views.Auth;
 using System;
 using System.Net;
+using System.Security.Cryptography;
+using System.Text;
 using System.Threading.Tasks;
 
 namespace KönyvTár.Views;
@@ -65,6 +67,18 @@ public partial class LoginWindow : Window
             var user = await _apiClient.RestoreSessionAsync(token);
             if (user.IsStaff)
             {
+                await OfflineStore.Instance.SaveAsync("session", IdentityKey(token), user);
+                OpenMainWindow();
+                return;
+            }
+        }
+        catch (ApiException exception) when (exception.IsNetworkFailure)
+        {
+            var user = await OfflineStore.Instance.LoadAsync<ApiUser>("session", IdentityKey(token));
+            if (user?.IsStaff == true)
+            {
+                _apiClient.SetCachedUser(user);
+                OfflineStatus.SetOffline(true);
                 OpenMainWindow();
                 return;
             }
@@ -146,6 +160,8 @@ public partial class LoginWindow : Window
             else
                 await SessionStore.ClearAsync();
 
+            await OfflineStore.Instance.SaveAsync("session", IdentityKey(_apiClient.SessionToken!), user);
+
             OpenMainWindow();
             ToastService.Instance.ShowSuccess($"Sikeres bejelentkezés: {user.FullName}.");
         }
@@ -174,11 +190,7 @@ public partial class LoginWindow : Window
         if (Application.Current?.ApplicationLifetime is not IClassicDesktopStyleApplicationLifetime desktop)
             return;
 
-        var viewModel = new MainWindowViewModel(
-            new ApiBookService(_apiClient),
-            new ApiUserService(_apiClient),
-            new ApiLendingService(_apiClient),
-            _apiClient.CurrentUser);
+        var viewModel = new MainWindowViewModel(_apiClient);
 
         var mainWindow = new MainWindow(viewModel, _apiClient);
 
@@ -186,4 +198,7 @@ public partial class LoginWindow : Window
         mainWindow.Show();
         Close();
     }
+
+    private static string IdentityKey(string token) => Convert.ToHexString(
+        SHA256.HashData(Encoding.UTF8.GetBytes(token)));
 }

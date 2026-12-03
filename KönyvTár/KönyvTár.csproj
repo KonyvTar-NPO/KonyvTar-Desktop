@@ -24,6 +24,7 @@
         <PackageReference Include="CommunityToolkit.Mvvm" Version="8.4.1" />
         <PackageReference Include="FluentIcons.Avalonia" Version="2.1.343" />
         <PackageReference Include="Material.Icons.Avalonia" Version="3.0.2" />
+        <PackageReference Include="Microsoft.Data.Sqlite" Version="11.0.0" />
     </ItemGroup>
 
     <ItemGroup>
